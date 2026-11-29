@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>rAF 时间戳负差值倒置 PoC</title>
+  <style>
+    html, body { margin: 0; height: 100%; overflow: hidden; touch-action: none; font-family: sans-serif; background: #f8fafc; }
+    #log {
+      position: fixed; top: 8px; left: 8px; right: 8px; z-index: 30;
+      background: rgba(15, 23, 42, 0.8);
+      backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+      color: #4ade80; font: 12px/1.4 monospace; padding: 8px; border-radius: 10px;
+      box-shadow: 0 8px 24px rgba(0,0,0,0.22); max-height: 150px; overflow: auto;
+    }
+    .bg-blur {
+      position: fixed; inset: 0; z-index: 0; pointer-events: none;
+      background: radial-gradient(circle at 30% 30%, rgba(56,189,248,0.18), transparent 50%),
+                  radial-gradient(circle at 70% 70%, rgba(244,63,94,0.16), transparent 50%);
+      backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+    }
+    #box {
+      position: fixed; left: 0; top: 0; width: 2800px; height: 1800px; z-index: 10;
+      transform-origin: 0 0; will-change: transform; user-select: none;
+    }
+    @keyframes breathe {
+      0%, 100% { opacity: 0.78; transform: scale(1); }
+      50% { opacity: 1; transform: scale(1.1); }
+    }
+    .heavy-dot {
+      transform-box: fill-box; transform-origin: center;
+      animation: breathe 1.6s ease-in-out infinite;
+    }
+  </style>
+</head>
+<body>
+  <div class="bg-blur"></div>
+  <div id="log" onclick="resetView()">快速双击“测试文字”附近（放到最大再点自动还原）...</div>
+  <div id="box">
+    <svg id="svg" width="2800" height="1800" viewBox="0 0 2800 1800" overflow="visible">
+      <defs>
+        <filter id="bgGlow" x="-15%" y="-15%" width="130%" height="130%">
+          <feGaussianBlur stdDeviation="5" />
+        </filter>
+      </defs>
+      <g id="bgBlurLayer" filter="url(#bgGlow)" opacity="0.3"></g>
+      <g id="layer"></g>
+    </svg>
+  </div>
+
+  <script>
+    const box = document.getElementById("box");
+    const bgBlurLayer = document.getElementById("bgBlurLayer");
+    const layer = document.getElementById("layer");
+    const logEl = document.getElementById("log");
+
+    // 12 条曲线 + 120 个负载节点（12列×10行）
+    (function buildSvg() {
+      const colors = ["#E5B800","#E4002B","#007A33","#003DA5","#DC8218","#00A3E0","#EB6183","#861F41","#685BC7","#1D56B0","#00B2A9"];
+      let bgHtml = "", fgHtml = "";
+      const LINE_COUNT = 20;
+      const COLS = 20;
+      const ROWS = 14;
+    
+      const lineStep = 1500 / Math.max(1, LINE_COUNT - 1);
+      for (let i = 0; i < LINE_COUNT; i++) {
+        const y = 150 + i * lineStep;
+        const path = `<path d="M 120 ${y} Q 700 ${y-60} 1400 ${y} T 2680 ${y}" fill="none" stroke="${colors[i % colors.length]}" stroke-width="6"/>`;
+        bgHtml += path;
+        fgHtml += path;
+      }
+    
+      const stepX = 2440 / Math.max(1, COLS - 1);
+      const stepY = 1500 / Math.max(1, ROWS - 1);
+      const total = COLS * ROWS;
+      for (let i = 0; i < total; i++) {
+        const x = 180 + (i % COLS) * stepX;
+        const y = 150 + Math.floor(i / COLS) * stepY;
+        const c = colors[i % colors.length];
+        bgHtml += `<circle cx="${x}" cy="${y}" r="18" fill="${c}"/>`;
+        fgHtml += `<circle class="heavy-dot" cx="${x}" cy="${y}" r="14" fill="${c}"/>`;
+        fgHtml += `<text x="${x}" y="${y}" text-anchor="middle" dominant-baseline="central" font-size="13" font-weight="800" fill="#fff">${(i%9)+2}</text>`;
+        fgHtml += `<text x="${x}" y="${y+24}" text-anchor="middle" font-size="12" font-weight="700" fill="#0f172a" stroke="#fff" stroke-width="2" paint-order="stroke">负载${i}</text>`;
+      }
+      fgHtml += `<rect x="1150" y="790" width="500" height="140" rx="20" fill="#fff1f2" stroke="#e11d48" stroke-width="6"/>`;
+      fgHtml += `<text x="1400" y="860" text-anchor="middle" dominant-baseline="central" font-size="72" font-weight="900" fill="#1e293b">测试文字</text>`;
+      bgBlurLayer.innerHTML = bgHtml;
+      layer.innerHTML = fgHtml;
+    })();
+
+    let curScale = 0.5, curX = 0, curY = 0, animFrame = null, lastClick = 0;
+
+    function resetView() {
+      if (animFrame) { cancelAnimationFrame(animFrame); animFrame = null; }
+      const w = window.innerWidth, h = window.innerHeight;
+      curScale = 0.5;
+      curX = w / 2 - 1400 * curScale;
+      curY = h / 2 - 860 * curScale;
+      box.style.transform = `translate3d(${curX}px, ${curY}px, 0) scale(${curScale})`;
+    }
+
+    function log(msg) {
+      logEl.innerHTML = msg + "<br>" + logEl.innerHTML.split("<br>").slice(0, 7).join("<br>");
+    }
+
+    function animateTo(targetScale, targetX, targetY, durationMs = 12, src = "") {
+      if (animFrame) cancelAnimationFrame(animFrame);
+      const startScale = curScale, startX = curX, startY = curY;
+      const startTime = performance.now();
+      let first = true;
+
+      function step(now) {
+        const diff = now - startTime;
+        const t = Math.min(1, diff / durationMs); // 缺少 Math.max(0, ...)
+        const ease = 1 - Math.pow(1 - t, 3);
+        curScale = startScale + (targetScale - startScale) * ease;
+        curX = startX + (targetX - startX) * ease;
+        curY = startY + (targetY - startY) * ease;
+
+        box.style.transform = `translate3d(${curX}px, ${curY}px, 0) scale(${curScale})`;
+        if (first || diff < 0 || curScale < 0) {
+          first = false;
+          const color = curScale < 0 ? "#f87171" : (diff < 0 ? "#fbbf24" : "#93c5fd");
+          log(`<span style="color:${color}">[${src}] diff=${diff.toFixed(2)}ms t=${t.toFixed(2)} scale:${startScale.toFixed(2)}→${curScale.toFixed(2)}</span>`);
+        }
+        animFrame = t < 1 ? requestAnimationFrame(step) : null;
+      }
+      animFrame = requestAnimationFrame(step);
+    }
+
+    function zoomAt(cx, cy, factor, src) {
+      if (curScale >= 4.8) {
+        const w = window.innerWidth, h = window.innerHeight;
+        animateTo(0.5, w / 2 - 1400 * 0.5, h / 2 - 860 * 0.5, 12, src + "-reset");
+        return;
+      }
+      const nextScale = Math.min(5, Math.max(0.12, curScale * factor));
+      const ratio = nextScale / curScale;
+      animateTo(nextScale, cx - (cx - curX) * ratio, cy - (cy - curY) * ratio, 12, src);
+    }
+
+    box.addEventListener("click", (e) => {
+      const now = Date.now();
+      if (now - lastClick < 280) {
+        zoomAt(e.clientX, e.clientY, 2.0, "click2");
+        lastClick = 0;
+        return;
+      }
+      lastClick = now;
+    });
+
+    box.addEventListener("dblclick", (e) => {
+      e.preventDefault();
+      zoomAt(e.clientX, e.clientY, 2.0, "dblclick");
+    });
+
+    resetView();
+  </script>
+</body>
+</html>
